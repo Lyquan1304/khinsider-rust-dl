@@ -27,14 +27,24 @@ fn sanitize_filename(name: &str) -> String {
 
 fn read_input(prompt: &str) -> String {
     print!("{}", prompt);
-    io::stdout().flush().unwrap();
+    let _ = io::stdout().flush();
     let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-    input.trim().to_string()
+    let _ = io::stdin().read_line(&mut input);
+    input.trim().trim_matches('"').trim_matches('\'').to_string()
 }
 
 async fn get_album_info(client: &Client, album_url: &str) -> Result<(String, Vec<String>)> {
-    let res = client.get(album_url).send().await?.text().await?;
+    let response = client
+        .get(album_url)
+        .send()
+        .await
+        .context("Không thể kết nối tới Khinsider")?;
+
+    if !response.status().is_success() {
+        anyhow::bail!("Máy chủ trả về mã lỗi HTTP: {}", response.status());
+    }
+
+    let res = response.text().await?;
     let document = Html::parse_document(&res);
 
     // Lấy tên Album
@@ -43,6 +53,7 @@ async fn get_album_info(client: &Client, album_url: &str) -> Result<(String, Vec
         .select(&h2_selector)
         .next()
         .map(|el| sanitize_filename(&el.text().collect::<String>()))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Unknown_Album".to_string());
 
     // Lấy danh sách link các bài hát trong bảng #songlist
@@ -58,12 +69,16 @@ async fn get_album_info(client: &Client, album_url: &str) -> Result<(String, Vec
             }
         }
 
-        if let Some(a) = row.select(&a_selector).next() {
+        // Duyệt TẤT CẢ các thẻ <a> trong hàng (tránh bị vướng nút Play ở cột đầu)
+        for a in row.select(&a_selector) {
             if let Some(href) = a.value().attr("href") {
-                if href.contains("/game-soundtracks/album/") {
-                    let full_url = base.join(href)?.to_string();
-                    if !track_pages.contains(&full_url) {
-                        track_pages.push(full_url);
+                if href.contains("/album/") && !href.starts_with("javascript") && !href.starts_with('#') {
+                    if let Ok(full_url) = base.join(href) {
+                        let url_str = full_url.to_string();
+                        if !track_pages.contains(&url_str) {
+                            track_pages.push(url_str);
+                        }
+                        break; // Đã lấy được link bài hát của hàng này
                     }
                 }
             }
@@ -71,7 +86,9 @@ async fn get_album_info(client: &Client, album_url: &str) -> Result<(String, Vec
     }
 
     if track_pages.is_empty() {
-        anyhow::bail!("Không tìm thấy bài hát nào. Hãy kiểm tra lại đường dẫn Album!");
+        anyhow::bail!(
+            "Không tìm thấy bài hát nào trong bảng #songlist.\nHãy đảm bảo bạn dán đúng link trang Album (không phải link trang chủ hoặc link 1 bài lẻ)."
+        );
     }
 
     Ok((album_title, track_pages))
@@ -87,14 +104,28 @@ async fn get_direct_audio_url(
 
     let a_selector = Selector::parse("a[href]").unwrap();
     let span_selector = Selector::parse("span.songDownloadLink").unwrap();
+    let base = Url::parse(BASE_URL)?;
 
     let mut links: HashMap<String, String> = HashMap::new();
 
     for a in document.select(&a_selector) {
-        if a.select(&span_selector).next().is_some() {
-            if let Some(href) = a.value().attr("href") {
-                if let Some(ext) = Path::new(href).extension().and_then(|s| s.to_str()) {
-                    links.insert(ext.to_lowercase(), href.to_string());
+        if let Some(href) = a.value().attr("href") {
+            let is_download_btn = a.select(&span_selector).next().is_some();
+            let lower = href.to_lowercase();
+            let is_audio_file = lower.ends_with(".mp3")
+                || lower.ends_with(".flac")
+                || lower.ends_with(".ogg")
+                || lower.ends_with(".m4a")
+                || lower.ends_with(".wav");
+
+            if is_download_btn || (is_audio_file && href.starts_with("http")) {
+                if let Ok(full_url) = base.join(href) {
+                    if let Some(ext) = Path::new(full_url.path())
+                        .extension()
+                        .and_then(|s| s.to_str())
+                    {
+                        links.insert(ext.to_lowercase(), full_url.to_string());
+                    }
                 }
             }
         }
@@ -127,7 +158,6 @@ async fn download_track(
         let filename = sanitize_filename(&decoded_name);
         let filepath = save_dir.join(&filename);
 
-        // Bỏ qua nếu file đã tải trước đó
         if filepath.exists() && fs::metadata(&filepath)?.len() > 0 {
             pb.inc(1);
             return Ok(());
@@ -146,17 +176,16 @@ async fn download_track(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     println!("=== KHINSIDER DOWNLOADER (RUST EDITION) ===");
 
     let album_url = read_input("Nhập URL Album: ");
     if !album_url.starts_with("http") {
-        println!("URL không hợp lệ!");
-        return Ok(());
+        anyhow::bail!("URL không hợp lệ! Link phải bắt đầu bằng https://");
     }
 
-    let fmt_input = read_input("Chọn định dạng ưu tiên (mp3 / flac) [Mặc định: mp3]: ").to_lowercase();
+    let fmt_input =
+        read_input("Chọn định dạng ưu tiên (mp3 / flac) [Mặc định: mp3]: ").to_lowercase();
     let preferred_format = if fmt_input == "flac" {
         "flac".to_string()
     } else {
@@ -165,7 +194,7 @@ async fn main() -> Result<()> {
 
     let client = Arc::new(
         Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .build()?,
     );
 
@@ -184,14 +213,15 @@ async fn main() -> Result<()> {
     let pb = ProgressBar::new(track_pages.len() as u64);
     pb.set_style(
         ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} bài ({eta})")?
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} bài ({eta})",
+            )?
             .progress_chars("#>-"),
     );
 
     let save_dir_arc = Arc::new(save_dir.clone());
     let fmt_arc = Arc::new(preferred_format);
 
-    // Tải bất đồng bộ tối đa 6 luồng cùng lúc
     let concurrency = 6;
     stream::iter(track_pages)
         .map(|url| {
@@ -200,8 +230,8 @@ async fn main() -> Result<()> {
             let fmt = Arc::clone(&fmt_arc);
             let pb = pb.clone();
             async move {
-                if let Err(e) = download_track(client, url.clone(), dir, fmt, pb).await {
-                    eprintln!("\nLỗi tải {}: {}", url, e);
+                if let Err(e) = download_track(client, url.clone(), dir, fmt, pb.clone()).await {
+                    pb.println(format!("Lỗi tải {}: {:#}", url, e));
                 }
             }
         })
@@ -211,7 +241,14 @@ async fn main() -> Result<()> {
 
     pb.finish_with_message("Hoàn tất!");
     println!("\nTải xong! Nhạc được lưu tại: {:?}", save_dir);
-    read_input("\nNhấn Enter để thoát...");
 
     Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("\n[LỖI]: {:#}", e);
+    }
+    read_input("\nNhấn Enter để thoát...");
 }
